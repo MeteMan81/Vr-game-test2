@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>DIY VR Hand Tracking Game</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: #050814;
+      font-family: system-ui, -apple-system, sans-serif;
+      color: white;
+      user-select: none;
+    }
+    #start-screen {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 20, 0.92);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      z-index: 20;
+    }
+    h1 { margin: 0 0 12px; font-size: 26px; color: #38bdf8; }
+    p { max-width: 340px; line-height: 1.5; color: #cbd5e1; margin-bottom: 24px; }
+    button {
+      background: #0ea5e9;
+      color: white;
+      border: none;
+      padding: 16px 32px;
+      font-size: 18px;
+      font-weight: bold;
+      border-radius: 12px;
+      cursor: pointer;
+      box-shadow: 0 4px 20px rgba(14, 165, 233, 0.5);
+    }
+    #hud {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      pointer-events: none;
+      z-index: 10;
+      font-size: 20px;
+      font-weight: bold;
+      text-shadow: 0 2px 6px rgba(0,0,0,0.8);
+    }
+    #cam-preview {
+      position: fixed;
+      bottom: 12px;
+      right: 12px;
+      width: 110px;
+      height: 82px;
+      border-radius: 8px;
+      border: 2px solid rgba(56, 189, 248, 0.5);
+      object-fit: cover;
+      opacity: 0.75;
+      z-index: 10;
+      transform: scaleX(1);
+    }
+    #status {
+      font-size: 13px;
+      color: #94a3b8;
+      background: rgba(0,0,0,0.5);
+      padding: 6px 10px;
+      border-radius: 8px;
+    }
+  </style>
+
+  <!-- Three.js for 3D VR World -->
+  <script src="https://cloudflare.com"></script>
+  <!-- MediaPipe Hands for Real-Time Camera Hand Tracking -->
+  <script src="https://jsdelivr.net" crossorigin="anonymous"></script>
+</head>
+<body>
+
+  <div id="start-screen">
+    <h1>VR Hand Pop</h1>
+    <p>1. Allow Camera & Motion access.<br>2. Put your phone in your headset.<br>3. Hold your hand in front of the back camera to pop the glowing orbs!</p>
+    <button id="start-btn">START VR GAME</button>
+  </div>
+
+  <div id="hud">
+    <div>SCORE: <span id="score">0</span></div>
+    <div id="status">Waiting to start...</div>
+  </div>
+
+  <video id="cam-preview" playsinline muted autoplay></video>
+
+  <script>
+    const startBtn = document.getElementById('start-btn');
+    const startScreen = document.getElementById('start-screen');
+    const scoreEl = document.getElementById('score');
+    const statusEl = document.getElementById('status');
+    const videoEl = document.getElementById('cam-preview');
+
+    let score = 0;
+    let scene, camera, renderer;
+    let handGroup, jointMeshes = [], boneLines = [];
+    let targets = [];
+    let audioCtx;
+
+    // Hand skeleton connections (21 landmarks)
+    const HAND_CONNECTIONS = [
+      [0,1],[1,2],[2,3],[3,4],       // Thumb
+      [0,5],[5,6],[6,7],[7,8],       // Index
+      [5,9],[9,10],[10,11],[11,12],  // Middle
+      [9,13],[13,14],[14,15],[15,16],// Ring
+      [13,17],[0,17],[17,18],[18,19],[19,20] // Pinky
+    ];
+
+    // Simple synth pop sound (zero external audio files needed)
+    function playPopSound() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(420, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(880, audioCtx.currentTime + 0.12);
+      gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.12);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.12);
+    }
+
+    function init3D() {
+      scene = new THREE.Scene();
+      scene.fog = new THREE.FogExp2(0x050814, 0.045);
+
+      camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.05, 100);
+      scene.add(camera);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      document.body.appendChild(renderer.domElement);
+
+      // Lighting
+      const ambient = new THREE.AmbientLight(0xffffff, 0.6);
+      scene.add(ambient);
+      const dirLight = new THREE.DirectionalLight(0x38bdf8, 1.2);
+      dirLight.position.set(2, 5, 3);
+      scene.add(dirLight);
+
+      // VR Grid Floor & Ceiling for spatial depth
+      const floorGrid = new THREE.GridHelper(30, 30, 0x0ea5e9, 0x1e293b);
+      floorGrid.position.y = -1.6;
+      scene.add(floorGrid);
+
+      const ceilingGrid = new THREE.GridHelper(30, 30, 0x6366f1, 0x0f172a);
+      ceilingGrid.position.y = 3.5;
+      scene.add(ceilingGrid);
+
+      // Create 3D Virtual Hand attached to Camera (so it stays in front of your view)
+      handGroup = new THREE.Group();
+      camera.add(handGroup);
+
+      const jointGeo = new THREE.SphereGeometry(0.022, 12, 12);
+      const jointMat = new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0284c7,
+        roughness: 0.2
+      });
+
+      for (let i = 0; i < 21; i++) {
+        const mesh = new THREE.Mesh(jointGeo, jointMat);
+        // Make fingertips slightly larger & brighter
+        if ([4, 8, 12, 16, 20].includes(i)) {
+          mesh.scale.set(1.35, 1.35, 1.35);
+        }
+        handGroup.add(mesh);
+        jointMeshes.push(mesh);
+      }
+
+      const boneMat = new THREE.LineBasicMaterial({ color: 0x7dd3fc, linewidth: 2 });
+      for (let i = 0; i < HAND_CONNECTIONS.length; i++) {
+        const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+        const line = new THREE.Line(geo, boneMat);
+        handGroup.add(line);
+        boneLines.push(line);
+      }
+      handGroup.visible = false;
+
+      // Spawn floating target orbs around the player
+      for (let i = 0; i < 12; i++) {
+        spawnTarget();
+      }
+
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+    }
+
+    function spawnTarget() {
+      const geo = new THREE.SphereGeometry(0.14, 20, 20);
+      const hue = Math.random();
+      const color = new THREE.Color().setHSL(hue, 0.9, 0.55);
+      const mat = new THREE.MeshStandardMaterial({
+        color: color,
+        emissive: color,
+        emissiveIntensity: 0.4,
+        roughness: 0.1
+      });
+      const orb = new THREE.Mesh(geo, mat);
+
+      // Place within arm's reach in front and slightly around the player
+      const angle = (Math.random() - 0.5) * 1.6; // spread left/right
+      const radius = 0.75 + Math.random() * 0.45; // distance in meters
+      orb.position.set(
+        Math.sin(angle) * radius,
+        (Math.random() - 0.3) * 0.8,
+        -Math.cos(angle) * radius
+      );
+      orb.userData = {
+        baseY: orb.position.y,
+        phase: Math.random() * Math.PI * 2
+      };
+
+      scene.add(orb);
+      targets.push(orb);
+    }
+
+    // Gyroscope Head Tracking (Works on Android & iOS)
+    function initGyro() {
+      let alpha = 0, beta = 0, gamma = 0;
+      const zee = new THREE.Vector3(0, 0, 1);
+      const euler = new THREE.Euler();
+      const q0 = new THREE.Quaternion();
+      const q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+
+      window.addEventListener('deviceorientation', (e) => {
+        if (e.alpha === null) return;
+        alpha = THREE.MathUtils.degToRad(e.alpha);
+        beta = THREE.MathUtils.degToRad(e.beta);
+        gamma = THREE.MathUtils.degToRad(e.gamma);
+
+        const orient = window.screen.orientation
+          ? THREE.MathUtils.degToRad(window.screen.orientation.angle)
+          : 0;
+
+        euler.set(beta, alpha, -gamma, 'YXZ');
+        camera.quaternion.setFromEuler(euler);
+        camera.quaternion.multiply(q1);
+        camera.quaternion.multiply(q0.setFromAxisAngle(zee, -orient));
+      });
+    }
+
+    // MediaPipe Hand Tracking Setup
+    async function initHandTracking() {
+      statusEl.textContent = "Starting rear camera...";
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 640 },
+          height: { ideal: 480 }
+        },
+        audio: false
+      });
+      videoEl.srcObject = stream;
+      await videoEl.play();
+
+      statusEl.textContent = "Loading AI hand tracker...";
+
+      const hands = new Hands({
+        locateFile: (file) => `https://jsdelivr.net{file}`
+      });
+
+      hands.setOptions({
+        maxNumHands: 1,
+        modelComplexity: 0, // 0 = fastest for mobile phones
+        minDetectionConfidence: 0.55,
+        minTrackingConfidence: 0.5
+      });
+
+      hands.onResults((results) => {
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+          statusEl.textContent = "Hand tracked!";
+          handGroup.visible = true;
+          const landmarks = results.multiHandLandmarks[0];
+
+          // Map 2D/3D normalized camera landmarks into 3D space in front of VR camera
+          landmarks.forEach((lm, idx) => {
+            const x = (lm.x - 0.5) * 1.4;
+            const y = -(lm.y - 0.5) * 1.1;
+            const z = -0.85 - (lm.z * 1.2);
+            jointMeshes[idx].position.set(x, y, z);
+          });
+
+          // Update skeleton lines
+          HAND_CONNECTIONS.forEach(([a, b], idx) => {
+            const posA = jointMeshes[a].position;
+            const posB = jointMeshes[b].position;
+            boneLines[idx].geometry.setFromPoints([posA, posB]);
+          });
+        } else {
+          statusEl.textContent = "Show hand to camera";
+          handGroup.visible = false;
+        }
+      });
+
+      // Process camera frames continuously
+      async function detectFrame() {
+        if (videoEl.readyState >= 2) {
+          await hands.send({ image: videoEl });
+        }
+        requestAnimationFrame(detectFrame);
+      }
+      detectFrame();
+    }
+
+    // Main Game Loop
+    function animate(time) {
+      requestAnimationFrame(animate);
+
+      // Gentle floating animation on targets
+      targets.forEach((orb) => {
+        orb.position.y = orb.userData.baseY + Math.sin(time * 0.003 + orb.userData.phase) * 0.06;
+        orb.rotation.y += 0.02;
+      });
+
+      // Check collisions between virtual hand joints and target orbs
+      if (handGroup && handGroup.visible) {
+        const jointWorldPos = new THREE.Vector3();
+        for (let i = targets.length - 1; i >= 0; i--) {
+          const orb = targets[i];
+          let hit = false;
+
+          // Check fingertips and palm center
+          for (const jIdx of [0, 4, 8, 12, 16, 20]) {
+            jointMeshes[jIdx].getWorldPosition(jointWorldPos);
+            if (jointWorldPos.distanceTo(orb.position) < 0.19) {
+              hit = true;
+              break;
+            }
+          }
+
+          if (hit) {
+            playPopSound();
+            scene.remove(orb);
+            targets.splice(i, 1);
+            score += 10;
+            scoreEl.textContent = score;
+            spawnTarget();
+          }
+        }
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    // Start Button Handler (Required by iOS/Android for Motion & Audio permissions)
+    startBtn.addEventListener('click', async () => {
+      try {
+        // Request iOS 13+ DeviceOrientation permission if needed
+        if (typeof DeviceOrientationEvent !== 'undefined' &&
+            typeof DeviceOrientationEvent.requestPermission === 'function') {
+          await DeviceOrientationEvent.requestPermission();
+        }
+
+        startScreen.style.display = 'none';
+        init3D();
+        initGyro();
+        animate(0);
+        await initHandTracking();
+      } catch (err) {
+        alert("Permission error: " + err.message + "\nMake sure you open this site over HTTPS and allow Camera access.");
+      }
+    });
+  </script>
+</body>
+</html>
